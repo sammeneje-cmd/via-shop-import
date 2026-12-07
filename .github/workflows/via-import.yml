@@ -6,7 +6,7 @@ on:
         description: Non-Danish ISO country code
         type: string
         required: true
-        default: CZ
+        default: DE
       publish:
         description: Publish validated shops
         type: boolean
@@ -18,11 +18,11 @@ permissions:
   contents: read
 concurrency:
   group: viamouse-registry-import
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   import:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,7 +31,7 @@ jobs:
       - name: Validate configuration
         env:
           REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
-          COUNTRY: ${{ inputs.country || 'CZ' }}
+          COUNTRY: ${{ inputs.country || 'DE' }}
         run: |
           python - <<'PY'
           import os,re
@@ -47,7 +47,7 @@ jobs:
           python -m py_compile import_shops.py
       - name: Record current public shop count
         env:
-          COUNTRY: ${{ inputs.country || 'CZ' }}
+          COUNTRY: ${{ inputs.country || 'DE' }}
         run: |
           python - <<'PY'
           import os,import_shops as base
@@ -57,7 +57,7 @@ jobs:
           PY
       - name: Import public food shops and hairdressers
         env:
-          COUNTRY: ${{ inputs.country || 'CZ' }}
+          COUNTRY: ${{ inputs.country || 'DE' }}
           PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
           REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
         run: |
@@ -66,7 +66,7 @@ jobs:
           python -u import_shops.py "${args[@]}"
       - name: Verify live public registry count
         env:
-          COUNTRY: ${{ inputs.country || 'CZ' }}
+          COUNTRY: ${{ inputs.country || 'DE' }}
         run: |
           python - <<'PY'
           import os,import_shops as base
