@@ -13,7 +13,7 @@ on:
         default: true
   push:
     branches: [main]
-    paths: ['.github/workflows/via-import.yml']
+    paths: ['.github/workflows/via-import.yml', 'import_shops.py']
 permissions:
   contents: read
 concurrency:
@@ -65,6 +65,7 @@ jobs:
           if [ "$PUBLISH" != true ]; then args+=(--dry-run); fi
           python -u import_shops.py "${args[@]}"
       - name: Verify live public registry count
+        if: always()
         env:
           COUNTRY: ${{ inputs.country || 'DE' }}
         run: |
