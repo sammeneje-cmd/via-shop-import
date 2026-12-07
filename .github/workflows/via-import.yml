@@ -13,7 +13,7 @@ on:
         default: true
   push:
     branches: [main]
-    paths: ['.github/workflows/via-import.yml', 'import_shops.py']
+    paths: ['.github/workflows/via-import.yml']
 permissions:
   contents: read
 concurrency:
@@ -21,6 +21,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   import:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.country != 'DE' && inputs.country != 'CZ' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -75,3 +76,8 @@ jobs:
           if not isinstance(j.get('total'),int): raise SystemExit('Public catalogue count unavailable')
           print('Public registry count after import:',j['total'])
           PY
+  paused:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' || inputs.country == 'DE' || inputs.country == 'CZ' }}
+    steps:
+      - run: echo 'Germany and Czechia imports paused; existing listings retained.'
