@@ -1,0 +1,76 @@
+name: ViaMouse shop expansion
+on:
+  workflow_dispatch:
+    inputs:
+      country:
+        description: Non-Danish ISO country code
+        type: string
+        required: true
+        default: CZ
+      publish:
+        description: Publish validated shops
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: ['.github/workflows/via-import.yml']
+permissions:
+  contents: read
+concurrency:
+  group: viamouse-registry-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate configuration
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+          COUNTRY: ${{ inputs.country || 'CZ' }}
+        run: |
+          python - <<'PY'
+          import os,re
+          c=os.environ['COUNTRY'].upper()
+          if not re.fullmatch('[A-Z]{2}',c) or c=='DK':
+              raise SystemExit('Choose a supported non-Danish country')
+          if len(os.environ.get('REGISTRY_IMPORT_TOKEN',''))<32:
+              raise SystemExit('Set the existing ViaMouse REGISTRY_IMPORT_TOKEN in this repository before publishing')
+          PY
+      - name: Install importer dependencies
+        run: |
+          python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+          python -m py_compile import_shops.py
+      - name: Record current public shop count
+        env:
+          COUNTRY: ${{ inputs.country || 'CZ' }}
+        run: |
+          python - <<'PY'
+          import os,import_shops as base
+          j=base.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':os.environ['COUNTRY'].upper()}).json()
+          if not isinstance(j.get('total'),int): raise SystemExit('Public catalogue count unavailable')
+          print('Public registry count before import:',j['total'])
+          PY
+      - name: Import public food shops and hairdressers
+        env:
+          COUNTRY: ${{ inputs.country || 'CZ' }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: |
+          args=(--source osm --country "$COUNTRY" --state state)
+          if [ "$PUBLISH" != true ]; then args+=(--dry-run); fi
+          python -u import_shops.py "${args[@]}"
+      - name: Verify live public registry count
+        env:
+          COUNTRY: ${{ inputs.country || 'CZ' }}
+        run: |
+          python - <<'PY'
+          import os,import_shops as base
+          j=base.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':os.environ['COUNTRY'].upper()}).json()
+          if not isinstance(j.get('total'),int): raise SystemExit('Public catalogue count unavailable')
+          print('Public registry count after import:',j['total'])
+          PY
