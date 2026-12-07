@@ -1,0 +1,115 @@
+name: Iran refresh and empty-country priority
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/priority-empty.yml']
+permissions:
+  contents: read
+concurrency:
+  group: via-empty-country-priority
+  cancel-in-progress: false
+jobs:
+  iran:
+    name: Iran refresh first
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: viamouse-country-IR
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Refresh Iran public shops
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import import_shops as b
+          j=b.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':'IR'}).json()
+          print('Public registry count before import:',j['total'],flush=True)
+          PY
+          python -u import_shops.py --source osm --country IR --state state
+      - name: Verify Iran public count
+        if: always()
+        run: |
+          python - <<'PY'
+          import import_shops as b
+          j=b.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':'IR'}).json()
+          print('Public registry count after import:',j['total'])
+          PY
+  plan:
+    name: Identify empty countries with available sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      countries: ${{ steps.plan.outputs.countries }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3'
+      - name: Build priority queue
+        id: plan
+        run: |
+          python -u - <<'PY'
+          import json,os,import_shops as b
+          empty='AE AG BB BH BN CF CL CR DM DO FM GD GM GN GW HT IL IN KI KM KN KW LC LK LT MH MY NE NR OM PL PS PW QA SA SC SG SM SN SS ST SY TG TJ TO TT TV UY UZ VA VC VE VN VU WS XK YE ZA ZM ZW'.split()
+          cat=b.catalogue()
+          priority='PL LT IN LK VN ZA CL CR UY AE SA MY SG QA KW OM BH IL'.split()
+          order=priority+sorted(set(empty)-set(priority))
+          countries=[c for c in order if c in empty and c in cat]
+          print('Empty-country priority queue:',countries)
+          print('Requires alternative or regional source:',sorted(set(empty)-set(cat)))
+          print('DK requires separate authorized CVR feed.')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('countries='+json.dumps(countries,separators=(',',':'))+'\n')
+          PY
+  empty:
+    name: Empty country ${{ matrix.country }}
+    needs: [iran,plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.countries != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        country: ${{ fromJSON(needs.plan.outputs.countries) }}
+    concurrency:
+      group: viamouse-country-${{ matrix.country }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Import only if still empty
+        env:
+          COUNTRY: ${{ matrix.country }}
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,subprocess,sys,import_shops as b
+          c=os.environ['COUNTRY']
+          j=b.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':c}).json()
+          n=j['total']
+          print('Public registry count before import:',n,flush=True)
+          if type(n)!=int or n<0: raise SystemExit('Invalid registry count')
+          if n: print('Already populated by another job; skip.')
+          else: subprocess.run([sys.executable,'-u','import_shops.py','--source','osm','--country',c,'--state','state'],check=True)
+          PY
+      - name: Verify public count
+        if: always()
+        env:
+          COUNTRY: ${{ matrix.country }}
+        run: |
+          python - <<'PY'
+          import os,import_shops as b
+          j=b.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':os.environ['COUNTRY']}).json()
+          print('Public registry count after import:',j['total'])
+          PY
