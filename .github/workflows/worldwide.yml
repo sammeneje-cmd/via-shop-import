@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/worldwide.yml']
+    paths: ['.github/workflows/worldwide-start.yml']
 permissions:
   contents: read
 concurrency:
@@ -11,7 +11,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   czechia:
-    name: Czechia first
+    if: ${{ false }}
+    name: Czechia paused
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
