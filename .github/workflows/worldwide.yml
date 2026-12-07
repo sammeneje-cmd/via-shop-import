@@ -1,0 +1,104 @@
+name: ViaMouse worldwide expansion
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/worldwide.yml']
+permissions:
+  contents: read
+concurrency:
+  group: viamouse-worldwide-expansion
+  cancel-in-progress: false
+jobs:
+  czechia:
+    name: Czechia first
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Import Czech public shops
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import import_shops as b
+          from pathlib import Path
+          s=b.Sender(False)
+          if len(s.token)<32: raise SystemExit('Missing registry import token')
+          url='https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf'
+          b.osm_run('CZ',url,Path('state/cz'),s)
+          print('Accepted/validated:',s.n,flush=True)
+          PY
+      - name: Verify Czech public count
+        if: always()
+        run: |
+          python - <<'PY'
+          import import_shops as b
+          j=b.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':'CZ'}).json()
+          print('Public registry count:',j['total'])
+          PY
+  plan:
+    name: Discover supported international extracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      countries: ${{ steps.plan.outputs.countries }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3'
+      - name: Build country queue
+        id: plan
+        run: |
+          python - <<'PY'
+          import json,os,import_shops as b
+          cat=b.catalogue()
+          priority=['SE','NO','FI','PL','NL','BE','FR','ES','IT','AT','CH','GB','IE','PT','GR','US','CA','AU','NZ','IR','PH']
+          countries=[c for c in priority if c in cat]+sorted(set(cat)-set(priority)-{'CZ','DE','DK'})
+          countries=[c for c in countries if c not in ('CZ','DE','DK')]
+          if not countries: raise SystemExit('No supported international extracts')
+          print('Queued country codes:',countries)
+          print('Missing country-level extracts:',sorted(set(b.LANG)-set(cat)-{'DK','DE','CZ'}))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('countries='+json.dumps(countries,separators=(',',':'))+'\n')
+          PY
+  worldwide:
+    name: Import ${{ matrix.country }}
+    needs: [plan,czechia]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        country: ${{ fromJSON(needs.plan.outputs.countries) }}
+    concurrency:
+      group: viamouse-country-${{ matrix.country }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Import public shops
+        env:
+          COUNTRY: ${{ matrix.country }}
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: python -u import_shops.py --source osm --country "$COUNTRY" --state state
+      - name: Verify public count
+        if: always()
+        env:
+          COUNTRY: ${{ matrix.country }}
+        run: |
+          python - <<'PY'
+          import os,import_shops as b
+          j=b.req('https://accounts.viamouse.com/api/public-registry',params={'site':'com','country':os.environ['COUNTRY']}).json()
+          print('Public registry count:',j['total'])
+          PY
