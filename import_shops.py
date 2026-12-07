@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """VIA V77 food and hairdresser importer. V76 scope preserved. No scraping Google or private contact data."""
-import argparse, datetime as dt, html, json, os, re, socket, sys, time, urllib.parse
+import argparse, datetime as dt, html, json, os, re, socket, struct, sys, time, urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 import requests
@@ -9,6 +9,7 @@ ROOT=Path(__file__).resolve().parent
 LANG=json.loads((ROOT/'languages.json').read_text())
 API='https://accounts.viamouse.com/api/registry-ingest'
 INDEX='https://download.geofabrik.de/index-v1-nogeom.json'
+PUBLIC_DOWNLOAD_HOSTS={'download.geofabrik.de','download-ext2.geofabrik.de'}
 LICENSES={'CC0','Public domain','CC BY 4.0','CC BY-SA 4.0','CC BY 3.0','CC BY-SA 3.0','CC BY 2.0','CC BY-SA 2.0'}
 EXCLUDED={'vacant','no','closed','disused','abandoned','yes','mall','wholesale','trade','outpost','storage_rental','funeral_directors'}
 S=requests.Session(); S.headers['User-Agent']='ViaMouseRegistry/77 (https://viamouse.com; public retail data importer)'
@@ -19,8 +20,8 @@ def geofabrik_https(value):
     try:
         u=urllib.parse.urlsplit(value); port=u.port
     except ValueError:return value
-    if u.scheme in ('http','https') and u.hostname=='download.geofabrik.de' and u.username is None and u.password is None and port in (None,80 if u.scheme=='http' else 443):
-        return urllib.parse.urlunsplit(('https','download.geofabrik.de',u.path,u.query,u.fragment))
+    if u.scheme in ('http','https') and u.hostname in PUBLIC_DOWNLOAD_HOSTS and u.username is None and u.password is None and port in (None,80 if u.scheme=='http' else 443):
+        return urllib.parse.urlunsplit(('https',u.hostname,u.path,u.query,u.fragment))
     return value
 
 @contextmanager
@@ -30,7 +31,7 @@ def geofabrik_ipv4(url):
     This importer issues requests synchronously in a single thread. Restore the
     urllib3 resolver policy even if a request raises. Other hosts are unchanged.
     """
-    if urllib.parse.urlsplit(url).hostname != 'download.geofabrik.de':
+    if urllib.parse.urlsplit(url).hostname not in PUBLIC_DOWNLOAD_HOSTS:
         yield
         return
     original=urllib3_connection.allowed_gai_family
@@ -59,7 +60,7 @@ def req(url,method='GET',**kwargs):
                 raise  # Never bypass certificate verification or retry a TLS validation error.
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 # Retry read-only public Geofabrik requests, not authenticated uploads.
-                if method not in ('GET','HEAD') or start!=('download.geofabrik.de',443) or attempt==2:
+                if method not in ('GET','HEAD') or start[0] not in PUBLIC_DOWNLOAD_HOSTS or attempt==2:
                     raise
                 delay=5*(attempt+1)
                 print(f'Geofabrik IPv4 connection attempt {attempt+1} failed; retry in {delay}s',file=sys.stderr,flush=True)
@@ -75,9 +76,12 @@ def req(url,method='GET',**kwargs):
             if method not in ('GET','HEAD') or not location:
                 raise RuntimeError(f'HTTP {status}: redirect refused for {method}')
             target=urllib.parse.urljoin(current,location)
-            if start==('download.geofabrik.de',443): target=geofabrik_https(target)
-            if origin(target)!=start:
-                raise RuntimeError('Cross-origin redirect refused')
+            if start[0] in PUBLIC_DOWNLOAD_HOSTS: target=geofabrik_https(target)
+            dest=origin(target)
+            if dest!=start:
+                public_redirect=(start[0] in PUBLIC_DOWNLOAD_HOSTS and start[1]==443 and dest[0] in PUBLIC_DOWNLOAD_HOSTS and dest[1]==443 and method in ('GET','HEAD') and not options.get('headers') and not options.get('auth') and not options.get('cookies'))
+                if not public_redirect: raise RuntimeError('Cross-origin redirect refused: '+start[0]+' -> '+dest[0])
+                print('Following trusted public Geofabrik mirror: '+dest[0],flush=True)
             if target in seen or hop==5:
                 raise RuntimeError('Redirect loop or limit exceeded')
             seen.add(target); current=target
@@ -143,6 +147,12 @@ def download(url,target):
     target.parent.mkdir(parents=True,exist_ok=True);part=target.with_suffix('.part')
     with req(url,stream=True) as r,part.open('wb') as f:
         for chunk in r.iter_content(1024*1024): f.write(chunk)
+    with part.open('rb') as f:
+        raw=f.read(4)
+        n=struct.unpack('>I',raw)[0] if len(raw)==4 else 0
+        if not (0<n<=65536 and b'OSMHeader' in f.read(n) and part.stat().st_size>1000000):
+            part.unlink(missing_ok=True)
+            raise RuntimeError('Download is not a valid regional OSM PBF')
     part.replace(target)
 
 def catalogue():
@@ -174,6 +184,7 @@ def food_snapshot(path):
 
 def osm_run(country,url,state,sender,photos=False):
     import osmium
+    state.mkdir(parents=True,exist_ok=True)
     pbf=state/(country+'.osm.pbf'); download(url,pbf)
     # Upserts only: a missing map object is not proof of closure. Preserve prior listings.
     ids=set(); prior=state/(country+'.ids.json')
@@ -245,6 +256,14 @@ def main():
         except Exception as e:failures.append('CVR: '+str(e));sender.batch=[]
     if a.source in ('osm','both'):
         try:
+            if (a.country or '').upper()=='DE':
+                # State extracts avoid the disk/index footprint of a 4+ GB national file.
+                regions=['brandenburg','hamburg','schleswig-holstein','mecklenburg-vorpommern','niedersachsen','nordrhein-westfalen','hessen','rheinland-pfalz','saarland','baden-wuerttemberg','bayern','sachsen','sachsen-anhalt','thueringen']
+                for region in regions:
+                    print('Germany region: '+region,flush=True)
+                    osm_run('DE','https://download.geofabrik.de/europe/germany/'+region+'-latest.osm.pbf',state/region,sender,a.photos)
+                print(f'Accepted/validated: {sender.n}'+(' (dry run)' if a.dry_run else ''),flush=True)
+                return
             cat=catalogue();countries=sorted(cat,key=lambda c:(c not in ('LU','MT','SG'),c)); cursor=state/'cursor.txt';i=int(cursor.read_text()) if cursor.exists() else 0
             # First small region is selected deterministically, later runs rotate through available country-level extracts.
             c=a.country.upper() if a.country else countries[i%len(countries)]
