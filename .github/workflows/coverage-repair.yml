@@ -1,0 +1,155 @@
+name: Repair missing and low coverage ViaMouse countries
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/coverage-repair.yml']
+permissions:
+  contents: read
+concurrency:
+  group: via-coverage-repair
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Check syntax and public storefront safeguards
+        run: |
+          python -m py_compile import_shops.py coverage_repair.py
+          python - <<'PY'
+          import coverage_repair as r
+          import import_shops as b
+          assert len(r.MAP)==77
+          assert r.MAP['AE']==('asia','united_arab_emirates')
+          tags={'name':'Test Cafe','amenity':'cafe','addr:city':'Test','addr:street':'Main','addr:housenumber':'1'}
+          assert b.shop_record(tags,'IR','node/1',35,51)
+          assert not b.shop_record(dict(tags,access='private'),'IR','node/1',35,51)
+          assert not b.shop_record(dict(tags,**{'addr:country':'US'}),'IR','node/1',35,51)
+          assert not b.shop_record(dict(tags,**{'addr:housenumber':''}),'IR','node/1',35,51)
+          print('Validation passed')
+          PY
+  iran:
+    name: Iran first
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: viamouse-country-IR
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Refresh eligible Iranian shops
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: python -u coverage_repair.py IR
+  empty:
+    name: Empty market ${{ matrix.country }}
+    needs: [validate, iran]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        country: [PL, LT, IN, LK, VN, ZA, CL, CR, UY, AE, SA, MY, SG, QA, KW, OM, BH, IL, AG, BB, BN, CF, DM, DO, FM, GD, GM, GN, GW, HT, KI, KM, KN, LC, MH, NE, NR, PS, PW, SC, SM, SN, SS, ST, SY, TG, TJ, TO, TT, TV, UZ, VA, VC, VE, VU, WS, XK, YE, ZM, ZW]
+    concurrency:
+      group: viamouse-country-${{ matrix.country }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Import missing country and verify counts
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+          COUNTRY: ${{ matrix.country }}
+        run: python -u coverage_repair.py "$COUNTRY" --only-empty
+  low:
+    name: Low coverage ${{ matrix.country }}
+    needs: [validate, iran, empty]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        country: [EG, NG, NO, AU, MA, CZ, BD, TH, JP, PK, US, PH, ID, CN, MX, TR]
+    concurrency:
+      group: viamouse-country-${{ matrix.country }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5'
+      - name: Refresh low coverage market
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+          COUNTRY: ${{ matrix.country }}
+        run: python -u coverage_repair.py "$COUNTRY"
+  denmark:
+    name: Verify Danish CVR registry
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: viamouse-country-DK
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3'
+      - name: Check authorized feed and refresh if configured
+        env:
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+          CVR_FEED_URL: ${{ secrets.CVR_FEED_URL }}
+          CVR_FEED_TOKEN: ${{ secrets.CVR_FEED_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, coverage_repair as r
+          print('Danish public registry count:', r.count('DK'))
+          if not os.environ.get('CVR_FEED_URL'):
+              raise SystemExit('Authorized CVR feed not configured; no Danish records changed')
+          r.run('DK')
+          print('Danish public registry count after:',r.count('DK'))
+          PY
+  audit:
+    name: Verify all targeted country counts
+    needs: [validate, iran, empty, low, denmark]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3'
+      - name: Report actual totals
+        run: |
+          python - <<'PY'
+          import coverage_repair as r,json
+          result={}
+          for c in 'IR PL LT IN LK VN ZA CL CR UY AE SA MY SG QA KW OM BH IL AG BB BN CF DM DO FM GD GM GN GW HT KI KM KN LC MH NE NR PS PW SC SM SN SS ST SY TG TJ TO TT TV UZ VA VC VE VU WS XK YE ZM ZW EG NG NO AU MA CZ BD TH JP PK US PH ID CN MX TR DK'.split():
+              try: result[c]=r.count(c)
+              except Exception: result[c]=None
+          print('COUNTS_JSON='+json.dumps(result,sort_keys=True))
+          print('ZERO='+','.join(c for c,n in result.items() if n==0))
+          print('UNKNOWN='+','.join(c for c,n in result.items() if n is None))
+          PY
