@@ -1,0 +1,83 @@
+name: Populate last empty ViaMouse markets
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/seed-empty-markets.yml']
+permissions:
+  contents: read
+concurrency:
+  group: via-last-empty-markets
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5' 'shapely>=2,<3'
+      - name: Validate country checks and address labels
+        run: |
+          python -m py_compile import_shops.py coverage_repair.py seed_empty_markets.py
+          python - <<'PY'
+          import seed_empty_markets as s
+          t={'name':'Example test cafe','amenity':'cafe','addr:city':'Example town'}
+          p=s.build(t,'SC','node/123',-4.6,55.4,[],True)
+          assert p and 'street address not listed' in p['address']
+          assert s.build(t,'SC','node/123',-4.6,55.4,[],False) is None
+          assert s.build(dict(t,access='private'),'SC','node/123',-4.6,55.4,[],True) is None
+          assert s.build(dict(t,**{'addr:country':'FR'}),'SC','node/123',-4.6,55.4,[],True) is None
+          assert s.build({'name':'test','amenity':'cafe'},'SC','node/123',-4.6,55.4,[],True) is None
+          assert len(s.TARGETS)==16
+          print('Country and truthful address tests passed')
+          PY
+  seed:
+    name: Populate ${{ matrix.country }}
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        country: ['CF', 'FM', 'GW', 'KI', 'KM', 'MH', 'NE', 'NR', 'PW', 'SC', 'SS', 'ST', 'TO', 'TV', 'WS', 'XK']
+    concurrency:
+      group: viamouse-country-${{ matrix.country }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3' 'osmium>=4,<5' 'shapely>=2,<3'
+      - name: Seed up to 100 verified public storefronts
+        env:
+          COUNTRY: ${{ matrix.country }}
+          REGISTRY_IMPORT_TOKEN: ${{ secrets.REGISTRY_IMPORT_TOKEN }}
+        run: python -u seed_empty_markets.py "$COUNTRY"
+  audit:
+    name: Audit live coverage after seed jobs
+    needs: [validate, seed]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests>=2.32,<3'
+      - name: Check public counts, including Denmark
+        run: |
+          python - <<'PY'
+          import json, coverage_repair as r
+          result={}
+          for c in 'CF FM GW KI KM MH NE NR PW SC SS ST TO TV WS XK DK'.split():
+              try: result[c]=r.count(c)
+              except Exception: result[c]=None
+          print('COUNTS_JSON='+json.dumps(result,sort_keys=True))
+          print('ZERO='+','.join(c for c,n in result.items() if n==0))
+          print('UNKNOWN='+','.join(c for c,n in result.items() if n is None))
+          PY
